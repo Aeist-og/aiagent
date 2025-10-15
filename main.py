@@ -1,13 +1,15 @@
 # --- RFP Agentic AI Demo ---
 # Simple version for beginners (runs directly in VS Code)
 
-from openai import OpenAI
+
+import os
+from dotenv import load_dotenv
+load_dotenv()
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
 # Step 1: Connect to OpenAI with your key
-client = OpenAI(api_key="REDACTED_OPENAI_API_KEY")
 
-# ---------- SALES AGENT ----------
-def sales_agent(rfp_text):
     """Summarizes the RFP and extracts requirements"""
     prompt = f"""
     You are a Sales Agent.
