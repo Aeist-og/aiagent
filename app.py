@@ -5,6 +5,10 @@ import sqlite3
 import pandas as pd
 from datetime import datetime, timezone
 import hashlib
+import hmac
+import html
+import secrets
+from urllib.parse import urlparse
 import numpy as np
 import smtplib
 from email.message import EmailMessage
@@ -118,7 +122,10 @@ seed_skus()
 # Utility functions (unchanged except names for boqs)
 # -----------------------------
 def hash_password(pw):
-    return hashlib.sha256(pw.encode()).hexdigest()
+    """Hash a password with a random 16-byte salt using PBKDF2-HMAC-SHA256."""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, 200_000)
+    return f"pbkdf2_sha256${salt.hex()}${dk.hex()}"
 
 def create_user(username, password):
     try:
@@ -131,7 +138,19 @@ def create_user(username, password):
 def verify_user(username, password):
     cur.execute("SELECT password_hash FROM users WHERE username = ?", (username,))
     row = cur.fetchone()
-    return bool(row and row[0] == hash_password(password))
+    if not row or not row[0]:
+        return False
+    stored = row[0]
+    if stored.startswith("pbkdf2_sha256$"):
+        try:
+            _, salt_hex, hash_hex = stored.split("$", 2)
+            dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 200_000)
+            return hmac.compare_digest(dk.hex(), hash_hex)
+        except ValueError:
+            return False
+    # Legacy unsalted SHA-256 fallback
+    legacy_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(legacy_hash, stored)
 
 def add_rfp(rec):
     cur.execute("""INSERT OR IGNORE INTO rfps (rfp_id, company, rfp_type, rfp_text, document, product, quantity, deadline, location, status, proposal)
@@ -228,6 +247,9 @@ def send_email_smtp(to_email, subject, body, from_email=None):
 # -----------------------------
 def fetch_page_text(url, timeout=10):
     try:
+        parsed = urlparse(url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return None, []
         headers = {"User-Agent":"Mozilla/5.0 (RFP-Scout/1.0)"}
         resp = requests.get(url, headers=headers, timeout=timeout)
         resp.raise_for_status()
@@ -354,10 +376,10 @@ st.sidebar.markdown(
     f"""
     <div style='display:flex; align-items:center; gap:10px; padding:8px 6px;'>
       <div style='width:48px; height:48px; background:linear-gradient(135deg,#8B5CF6,#EC4899); border-radius:50%; display:flex; align-items:center; justify-content:center; color:white; font-weight:700;'>
-        {st.session_state.username[:1].upper() if st.session_state.username else "U"}
+        {html.escape(st.session_state.username[:1].upper()) if st.session_state.username else "U"}
       </div>
       <div>
-        <div style='font-weight:700'>{st.session_state.username}</div>
+        <div style='font-weight:700'>{html.escape(st.session_state.username)}</div>
         <div style='font-size:12px; color:#666;'> </div>
       </div>
     </div>
@@ -444,7 +466,9 @@ elif menu == "Chatbox":
     with chat_container:
         for i, msg in enumerate(st.session_state.chat_history):
             with st.chat_message(msg["role"], avatar="🧑" if msg["role"] == "user" else "🤖"):
-                st.markdown(f'<div class="chat-message {'user-message' if msg["role"] == "user" else 'assistant-message'}">{msg["content"]}</div>', unsafe_allow_html=True)
+                msg_cls = "user-message" if msg["role"] == "user" else "assistant-message"
+                safe_content = html.escape(str(msg["content"])).replace("\n", "<br>")
+                st.markdown(f'<div class="chat-message {msg_cls}">{safe_content}</div>', unsafe_allow_html=True)
 
     # Placeholder for current assistant response
     current_response_placeholder = st.empty()
@@ -464,7 +488,8 @@ elif menu == "Chatbox":
         st.session_state.chat_input_disabled = True
         with chat_container:
             with st.chat_message("user", avatar="🧑"):
-                st.markdown(f'<div class="chat-message user-message">{user_input}</div>', unsafe_allow_html=True)
+                safe_user = html.escape(str(user_input)).replace("\n", "<br>")
+                st.markdown(f'<div class="chat-message user-message">{safe_user}</div>', unsafe_allow_html=True)
         st.session_state.generate_response = True
         st.rerun()
 
@@ -542,7 +567,8 @@ elif menu == "Chatbox":
                         for chunk in stream:
                             if chunk.choices and chunk.choices[0].delta.content is not None:
                                 full_response += chunk.choices[0].delta.content
-                                message_placeholder.markdown(f'<div class="chat-message assistant-message">{full_response}</div>', unsafe_allow_html=True)
+                                safe_resp = html.escape(full_response).replace("\n", "<br>")
+                                message_placeholder.markdown(f'<div class="chat-message assistant-message">{safe_resp}</div>', unsafe_allow_html=True)
 
                 # Handle tool calls after streaming (always re-call non-streaming to check for tools)
                 try:
@@ -581,18 +607,21 @@ elif menu == "Chatbox":
                                 tool_result = "Unknown function called."
 
                             full_response += f"\n\n{tool_result}"
-                            message_placeholder.markdown(f'<div class="chat-message assistant-message">{full_response}</div>', unsafe_allow_html=True)
+                            safe_resp = html.escape(full_response).replace("\n", "<br>")
+                            message_placeholder.markdown(f'<div class="chat-message assistant-message">{safe_resp}</div>', unsafe_allow_html=True)
                 except Exception as e:
                     error_msg = f"Error in tool handling: {str(e)}"
                     full_response += f"\n\n{error_msg}"
-                    message_placeholder.markdown(f'<div class="chat-message assistant-message">{full_response}</div>', unsafe_allow_html=True)
+                    safe_resp = html.escape(full_response).replace("\n", "<br>")
+                    message_placeholder.markdown(f'<div class="chat-message assistant-message">{safe_resp}</div>', unsafe_allow_html=True)
 
                 st.session_state.chat_history.append({"role": "assistant", "content": full_response})
             except Exception as e:
                 error_msg = f"Error: Failed to get AI response. {str(e)}. Please check your API key or try again."
                 with chat_container:
                     with st.chat_message("assistant", avatar="🤖"):
-                        st.markdown(f'<div class="chat-message assistant-message">{error_msg}</div>', unsafe_allow_html=True)
+                        safe_err = html.escape(error_msg).replace("\n", "<br>")
+                        st.markdown(f'<div class="chat-message assistant-message">{safe_err}</div>', unsafe_allow_html=True)
                 st.session_state.chat_history.append({"role": "assistant", "content": error_msg})
         else:
             with chat_container:
@@ -1002,28 +1031,41 @@ elif menu == "Draft Quotation":
             def build_proposal_html(rfp_rec, proposal_text):
                 bom_df = list_boqs_for_rfp(rfp_rec['rfp_id'])
                 css = """<style>body{font-family:Arial;color:#222} table,th,td{border:1px solid #ddd;border-collapse:collapse;padding:8px} th{background:#f5f5f5}</style>"""
-                meta = f"<h1>Your Company</h1><div><strong>Proposal for: </strong>{rfp_rec['company']}</div><div><strong>RFP:</strong> {rfp_rec['rfp_text']}</div>"
+                safe_company = html.escape(str(rfp_rec['company']))
+                safe_rfp_text = html.escape(str(rfp_rec['rfp_text']))
+                meta = f"<h1>Your Company</h1><div><strong>Proposal for: </strong>{safe_company}</div><div><strong>RFP:</strong> {safe_rfp_text}</div>"
                 bom_html = ""
                 if not bom_df.empty:
                     bom_html += "<h3>BOQ</h3><table><tr><th>SKU</th><th>Qty</th><th>Notes</th></tr>"
                     for _, r in bom_df.iterrows():
-                        bom_html += f"<tr><td>{r['sku']}</td><td>{r['qty']}</td><td>{r['notes'] or ''}</td></tr>"
+                        bom_html += (
+                            f"<tr><td>{html.escape(str(r['sku']))}</td>"
+                            f"<td>{html.escape(str(r['qty']))}</td>"
+                            f"<td>{html.escape(str(r['notes'] or ''))}</td></tr>"
+                        )
                     bom_html += "</table>"
-                html = f"<!doctype html><html><head>{css}</head><body>{meta}<h3>Proposal</h3><div>{proposal_text.replace('\\n','<br/>')}</div>{bom_html}<div style='margin-top:18px'><small>Generated on {datetime.now(timezone.utc).isoformat()}</small></div></body></html>"
-                return html
+                safe_proposal = html.escape(str(proposal_text)).replace("\n", "<br/>")
+                doc_html = (
+                    f"<!doctype html><html><head>{css}</head><body>{meta}"
+                    f"<h3>Proposal</h3><div>{safe_proposal}</div>{bom_html}"
+                    f"<div style='margin-top:18px'><small>Generated on {datetime.now(timezone.utc).isoformat()}</small></div>"
+                    f"</body></html>"
+                )
+                return doc_html
 
             if st.button("Export to PDF"):
-                html = build_proposal_html(rec, edited)
+                proposal_html = build_proposal_html(rec, edited)
+                safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(selected))
                 # try weasy/pdfkit/reportlab fallback (same as before)
                 try:
                     from weasyprint import HTML
-                    pdf_bytes = HTML(string=html).write_pdf()
+                    pdf_bytes = HTML(string=proposal_html).write_pdf()
                 except Exception:
                     try:
                         import pdfkit
-                        path = f"proposals/{selected}_proposal.pdf"
+                        path = f"proposals/{safe_id}_proposal.pdf"
                         os.makedirs("proposals", exist_ok=True)
-                        pdfkit.from_string(html, path)
+                        pdfkit.from_string(proposal_html, path)
                         with open(path, "rb") as f:
                             pdf_bytes = f.read()
                     except Exception:
@@ -1033,7 +1075,7 @@ elif menu == "Draft Quotation":
                         buffer = BytesIO()
                         c = canvas.Canvas(buffer, pagesize=A4)
                         textobject = c.beginText(40, 800)
-                        plain = re.sub('<[^<]+?>', '', html)
+                        plain = re.sub('<[^<]+?>', '', proposal_html)
                         for ln in plain.splitlines():
                             if textobject.getY() < 40:
                                 c.drawText(textobject)
@@ -1046,7 +1088,7 @@ elif menu == "Draft Quotation":
                         buffer.close()
                 # save & download
                 os.makedirs("proposals", exist_ok=True)
-                out_path = f"proposals/{selected}_proposal.pdf"
+                out_path = f"proposals/{safe_id}_proposal.pdf"
                 with open(out_path, "wb") as f:
                     f.write(pdf_bytes)
                 add_notice(selected, "Proposal Exported", f"Exported by {st.session_state.username}")

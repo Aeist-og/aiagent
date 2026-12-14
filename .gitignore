@@ -18,10 +18,12 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Local databases
+# Local databases & generated outputs
 *.db
 *.sqlite
 *.sqlite3
+users.csv
+proposals/
 
 # OS / Editor
 .DS_Store
