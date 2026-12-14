@@ -21,6 +21,8 @@ import re
 # OpenAI client
 from openai import OpenAI
 
+st.set_page_config(page_title="Agentic RFP", layout="wide")
+
 # -----------------------------
 # Load environment
 # -----------------------------
@@ -40,6 +42,7 @@ if not OPENAI_API_KEY:
 # -----------------------------
 DB_FILE = "rfp_app_full.db"
 
+@st.cache_resource
 def init_db():
     conn = sqlite3.connect(DB_FILE, check_same_thread=False)
     cur = conn.cursor()
@@ -336,7 +339,6 @@ Return ONLY a JSON array.
 # -----------------------------
 # Streamlit UI & navigation
 # -----------------------------
-st.set_page_config(page_title="Agentic RFP (updated)", layout="wide")
 
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
@@ -345,7 +347,7 @@ if "username" not in st.session_state:
 if "page" not in st.session_state:
     st.session_state.page = "Profile"
 
-# Authentication (unchanged, no experimental_rerun)
+# Authentication
 if not st.session_state.logged_in:
     st.title("🔐 Sign In / Create Account")
     tab1, tab2 = st.tabs(["Sign In", "Create Account"])
@@ -353,19 +355,21 @@ if not st.session_state.logged_in:
         uname = st.text_input("Username", key="login_user")
         pw = st.text_input("Password", type="password", key="login_pwd")
         if st.button("Sign In"):
-            if verify_user(uname, pw):
+            if verify_user(uname.strip(), pw):
                 st.session_state.logged_in = True
-                st.session_state.username = uname
-                st.success(f"Welcome {uname} — you are now signed in.")
-                # leave page as Profile by default
-                st.stop()
+                st.session_state.username = uname.strip()
+                st.session_state["nav_menu"] = "Profile"
+                st.rerun()
             else:
                 st.error("Invalid credentials")
     with tab2:
         new_uname = st.text_input("New username", key="signup_user")
         new_pw = st.text_input("New password", type="password", key="signup_pwd")
         if st.button("Create Account"):
-            if create_user(new_uname, new_pw):
+            clean_uname = new_uname.strip()
+            if not clean_uname or len(new_pw) < 6:
+                st.error("Enter a username and a password of at least 6 characters.")
+            elif create_user(clean_uname, new_pw):
                 st.success("Account created — sign in now.")
             else:
                 st.error("Username already exists.")
@@ -397,7 +401,7 @@ menu = st.sidebar.radio("Menu", [
     "Draft Quotation",
     "Notices",
     "Logout"
-])
+], key="nav_menu")
 
 # ---------- Pages ----------
 
@@ -415,7 +419,6 @@ if menu == "Profile":
 
 # Chatbox
 elif menu == "Chatbox":
-    st.set_page_config(page_title="AI Chatbox", layout="wide", initial_sidebar_state="collapsed")
     st.markdown("""
     <style>
     .chat-container {
@@ -648,7 +651,8 @@ elif menu == "Find / Discover RFPs":
             st.info(f"Scanning {len(urls)} URLs (up to {pages_to_scan} pages each)...")
             for url in urls:
                 for p in range(1, pages_to_scan+1):
-                    scan_url = url if p == 1 else f"{url}?page={p}"
+                    sep = "&" if "?" in url else "?"
+                    scan_url = url if p == 1 else f"{url}{sep}page={p}"
                     text, pdfs = fetch_page_text(scan_url)
                     if not text:
                         st.warning(f"Failed to fetch {scan_url}")
@@ -843,108 +847,106 @@ elif menu == "Run AI Agents":
                 if client:
                     ensure_sku_embeddings()
                 skus = load_skus_with_embeddings()
+                agent_results = []
 
                 for rfp_id in choices:
                     row = pd.read_sql_query("SELECT * FROM rfps WHERE rfp_id = ?", conn, params=(rfp_id,)).iloc[0]
-                    st.markdown(f"### Processing RFP: {rfp_id} — {row['company']}")
 
-                    # -----------------------
-                    # Sales Summary (collapsible)
-                    # -----------------------
-                    with st.expander("📄 Sales Summary", expanded=True):
-                        if client:
-                            prompt_sales = f"Summarize the RFP in 4 bullets: product, qty, key specs, testing. Respond in plain text only, using simple bullet points without any LaTeX, math notation, or special formatting.\nRFP:\n{row['rfp_text']}"
-                            try:
-                                res = client.chat.completions.create(model="gpt-4o-mini", messages=[{"role":"user","content":prompt_sales}])
-                                summary = res.choices[0].message.content
-                            except Exception as e:
-                                summary = f"(Sales AI failed: {e})"
-                        else:
-                            summary = "AI key missing; no summary."
-                        st.write(summary)
+                    summary = "AI key missing; no summary."
+                    sales_ok = False
+                    if client:
+                        prompt_sales = f"Summarize the RFP in 4 bullets: product, qty, key specs, testing. Respond in plain text only, using simple bullet points without any LaTeX, math notation, or special formatting.\nRFP:\n{row['rfp_text']}"
+                        try:
+                            res = client.chat.completions.create(model="gpt-4o-mini", messages=[{"role":"user","content":prompt_sales}])
+                            summary = res.choices[0].message.content
+                            sales_ok = True
+                        except Exception as e:
+                            summary = f"(Sales AI failed: {e})"
 
-                    # -----------------------
-                    # Technical Match (collapsible)
-                    # -----------------------
-                    with st.expander("🛠 Technical Match", expanded=False):
-                        tech_output = "No match"
-                        best = None
-                        if client:
-                            try:
-                                emb = client.embeddings.create(model="text-embedding-3-small", input=summary if summary else row['rfp_text']).data[0].embedding
-                                emb = np.array(emb, dtype=np.float32)
-                                best_score = -1.0
-                                for s in skus:
-                                    if s['emb'] is None:
-                                        continue
-                                    sim = np.dot(emb, s['emb']) / (np.linalg.norm(emb)*np.linalg.norm(s['emb'])+1e-8)
-                                    if sim > best_score:
-                                        best_score = sim
-                                        best = s
-                                if best:
-                                    tech_output = f"Best match: {best['sku']} — {best['title']} (score {best_score:.3f})\nSpecs: {best['specs']}\nLead time: {best['lead']} days\nUnit cost: ₹{best['cost']:.2f}"
-                                else:
-                                    tech_output = "No embedding match or embeddings missing."
-                            except Exception as e:
-                                # Fallback to AI-generated technical match
-                                prompt_tech = f"Technical Agent: Based on the RFP summary '{summary}', suggest the best matching cable/wire SKU from our catalog: CBL101 (11kV XLPE Copper Cable, 11kV XLPE insulation, copper conductor, ₹9000, 14 days), CBL102 (33kV PVC Aluminum Cable, 33kV PVC insulation, aluminum conductor, ₹15000, 21 days), CBL103 (1.1kV PVC Copper Cable, 1.1kV PVC insulation, copper conductor, ₹2500, 7 days). Provide a description in this format: Best match: SKU — Title\nSpecs: ...\nLead time: ... days\nUnit cost: ₹.... Respond in plain text only, without LaTeX, math notation, or special formatting."
-                                try:
-                                    res = client.chat.completions.create(model="gpt-4o-mini", messages=[{"role":"user","content":prompt_tech}])
-                                    tech_output = res.choices[0].message.content
-                                except Exception as e2:
-                                    tech_output = f"Technical AI failed: {e2}"
-                        else:
-                            tech_output = "AI key missing; cannot match."
-                        st.info(tech_output)
-
-                        # Create BOQ
-                        with st.expander("➕ Create BOQ from Technical Match"):
+                    tech_output = "AI key missing; cannot match."
+                    best = None
+                    if client:
+                        try:
+                            emb_input = summary if sales_ok and summary else (row['rfp_text'] or row['product'] or rfp_id)
+                            emb = client.embeddings.create(model="text-embedding-3-small", input=emb_input).data[0].embedding
+                            emb = np.array(emb, dtype=np.float32)
+                            best_score = -1.0
+                            for s in skus:
+                                if s['emb'] is None:
+                                    continue
+                                sim = np.dot(emb, s['emb']) / (np.linalg.norm(emb)*np.linalg.norm(s['emb'])+1e-8)
+                                if sim > best_score:
+                                    best_score = sim
+                                    best = s
                             if best:
-                                create_qty = st.number_input(f"Qty for SKU {best['sku']}", min_value=1, value=int(row['quantity']), key=f"boq_{rfp_id}")
-                                bom_notes = st.text_input("Notes (optional)", key=f"boq_notes_{rfp_id}")
-                                if st.button(f"Save BOQ for {rfp_id}", key=f"save_boq_{rfp_id}"):
-                                    insert_boq(rfp_id, best['sku'], create_qty, bom_notes)
-                                    add_notice(rfp_id, "BOQ Created", f"SKU {best['sku']} x{create_qty} by {st.session_state.username}")
-                                    st.success("BOQ saved.")
-
-                    # -----------------------
-                    # Pricing (collapsible)
-                    # -----------------------
-                    with st.expander("💰 Pricing", expanded=False):
-                        if client:
-                            prompt_price = f"Pricing Agent: produce unit price, testing, freight, taxes assumptions, total in INR. Use simple numbers and text for calculations, no LaTeX or math notation. Structure as a clear breakdown with totals. Respond in plain text only.\nSummary:\n{summary}\nTech Match:\n{tech_output}"
+                                tech_output = f"Best match: {best['sku']} — {best['title']} (score {best_score:.3f})\nSpecs: {best['specs']}\nLead time: {best['lead']} days\nUnit cost: ₹{best['cost']:.2f}"
+                            else:
+                                tech_output = "No embedding match or embeddings missing."
+                        except Exception:
+                            prompt_tech = f"Technical Agent: Based on the RFP summary '{summary}', suggest the best matching cable/wire SKU from our catalog: CBL101 (11kV XLPE Copper Cable, 11kV XLPE insulation, copper conductor, ₹9000, 14 days), CBL102 (33kV PVC Aluminum Cable, 33kV PVC insulation, aluminum conductor, ₹15000, 21 days), CBL103 (1.1kV PVC Copper Cable, 1.1kV PVC insulation, copper conductor, ₹2500, 7 days). Provide a description in this format: Best match: SKU — Title\nSpecs: ...\nLead time: ... days\nUnit cost: ₹.... Respond in plain text only, without LaTeX, math notation, or special formatting."
                             try:
-                                res_p = client.chat.completions.create(model="gpt-4o-mini", messages=[{"role":"user","content":prompt_price}])
-                                pricing = res_p.choices[0].message.content
-                            except Exception as e:
-                                pricing = f"(Pricing AI failed: {e})"
-                        else:
-                            pricing = "AI key missing."
+                                res = client.chat.completions.create(model="gpt-4o-mini", messages=[{"role":"user","content":prompt_tech}])
+                                tech_output = res.choices[0].message.content
+                            except Exception as e2:
+                                tech_output = f"Technical AI failed: {e2}"
 
-                        st.warning(pricing)
+                    pricing = "AI key missing."
+                    if client:
+                        prompt_price = f"Pricing Agent: produce unit price, testing, freight, taxes assumptions, total in INR. Use simple numbers and text for calculations, no LaTeX or math notation. Structure as a clear breakdown with totals. Respond in plain text only.\nSummary:\n{summary}\nTech Match:\n{tech_output}"
+                        try:
+                            res_p = client.chat.completions.create(model="gpt-4o-mini", messages=[{"role":"user","content":prompt_price}])
+                            pricing = res_p.choices[0].message.content
+                        except Exception as e:
+                            pricing = f"(Pricing AI failed: {e})"
 
-                    # -----------------------
-                    # Summary (collapsible)
-                    # -----------------------
-                    with st.expander("📋 Summary", expanded=False):
-                        if client:
-                            prompt_summary = f"Summarize the entire proposal in 3-4 sentences. Respond in plain text only, without LaTeX, math notation, or special formatting.\nSales Summary: {summary}\nTechnical Match: {tech_output}\nPricing: {pricing}"
-                            try:
-                                res_s = client.chat.completions.create(model="gpt-4o-mini", messages=[{"role":"user","content":prompt_summary}])
-                                summary_text = res_s.choices[0].message.content
-                            except Exception as e:
-                                summary_text = f"(Summary AI failed: {e})"
-                        else:
-                            summary_text = "AI key missing; no summary."
-                        st.write(summary_text)
+                    summary_text = "AI key missing; no summary."
+                    if client:
+                        prompt_summary = f"Summarize the entire proposal in 3-4 sentences. Respond in plain text only, without LaTeX, math notation, or special formatting.\nSales Summary: {summary}\nTechnical Match: {tech_output}\nPricing: {pricing}"
+                        try:
+                            res_s = client.chat.completions.create(model="gpt-4o-mini", messages=[{"role":"user","content":prompt_summary}])
+                            summary_text = res_s.choices[0].message.content
+                        except Exception as e:
+                            summary_text = f"(Summary AI failed: {e})"
 
-                    # -----------------------
-                    # Save combined proposal
-                    # -----------------------
                     combined = f"SALES:\n{summary}\n\nTECH:\n{tech_output}\n\nPRICING:\n{pricing}"
                     update_proposal_and_status(rfp_id, combined, status="Reviewed")
                     add_notice(rfp_id, "Proposal Generated", f"Generated by AI for {rfp_id}")
-                    st.success(f"Saved proposal for {rfp_id} and status=Reviewed.")
+                    agent_results.append({
+                        "rfp_id": rfp_id,
+                        "company": row['company'],
+                        "quantity": max(1, int(row['quantity'] or 1)),
+                        "summary": summary,
+                        "tech_output": tech_output,
+                        "best_sku": best['sku'] if best else None,
+                        "pricing": pricing,
+                        "summary_text": summary_text,
+                    })
+                st.session_state["agent_results"] = agent_results
+
+        for res_item in st.session_state.get("agent_results", []):
+            rid = res_item["rfp_id"]
+            st.markdown(f"### Processing RFP: {rid} — {res_item['company']}")
+            with st.expander("📄 Sales Summary", expanded=True):
+                st.write(res_item["summary"])
+            with st.expander("🛠 Technical Match", expanded=False):
+                st.info(res_item["tech_output"])
+                if res_item["best_sku"]:
+                    create_qty = st.number_input(
+                        f"Qty for SKU {res_item['best_sku']}",
+                        min_value=1,
+                        value=res_item["quantity"],
+                        key=f"boq_{rid}",
+                    )
+                    bom_notes = st.text_input("Notes (optional)", key=f"boq_notes_{rid}")
+                    if st.button(f"Save BOQ for {rid}", key=f"save_boq_{rid}"):
+                        insert_boq(rid, res_item["best_sku"], create_qty, bom_notes)
+                        add_notice(rid, "BOQ Created", f"SKU {res_item['best_sku']} x{create_qty} by {st.session_state.username}")
+                        st.success("BOQ saved.")
+            with st.expander("💰 Pricing", expanded=False):
+                st.warning(res_item["pricing"])
+            with st.expander("📋 Summary", expanded=False):
+                st.write(res_item["summary_text"])
+            st.success(f"Saved proposal for {rid} and status=Reviewed.")
 # BOQ & POs
 elif menu == "BOQ & POs":
     pass  # Placeholder to ensure the block is not empty
@@ -982,9 +984,12 @@ elif menu == "BOQ & POs":
         vendor = st.text_input("Vendor", value=r_info['company'])
         total = st.number_input("Estimated total (INR)", min_value=0.0)
         if st.button("Create PO"):
-            create_po(po_id, sel2, vendor, float(total))
-            add_notice(sel2, "PO Created", f"PO {po_id} created by {st.session_state.username}")
-            st.success(f"PO {po_id} created.")
+            if not po_id.strip():
+                st.error("Enter a PO ID.")
+            else:
+                create_po(po_id.strip(), sel2, vendor, float(total))
+                add_notice(sel2, "PO Created", f"PO {po_id.strip()} created by {st.session_state.username}")
+                st.success(f"PO {po_id.strip()} created.")
 
     st.markdown("---")
     st.subheader("Recent POs")
@@ -1123,9 +1128,9 @@ elif menu == "Dashboard":
             pass
         st.dataframe(list_rfps_df()[['rfp_id','company','product','quantity','deadline','status']])
 
-# Logout (no experimental rerun)
+# Logout
 elif menu == "Logout":
     st.session_state.logged_in = False
     st.session_state.username = ""
-    st.success("Logged out — refresh page to sign in again.")
-    st.stop()
+    st.session_state.pop("agent_results", None)
+    st.rerun()

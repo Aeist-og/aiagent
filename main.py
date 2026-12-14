@@ -98,18 +98,24 @@ def pricing_agent(technical_output):
 
 # ---------- MASTER FLOW ----------
 if __name__ == "__main__":
+    from openai import OpenAIError
+
     rfp_text = """
     Tender for supply of 500 meters of 11kV XLPE insulated copper cable conforming to IS 7098 Part II.
     Testing to be done at site before acceptance. Submission deadline: November 25, 2025.
     """
 
-    summary = sales_agent(rfp_text)
-    tech_output = technical_agent(summary)
-    pricing = pricing_agent(tech_output)
+    try:
+        summary = sales_agent(rfp_text)
+        tech_output = technical_agent(summary)
+        pricing = pricing_agent(tech_output)
 
-    print("\n==============================")
-    print("FINAL RFP RESPONSE (SIMULATED)")
-    print("==============================")
-    print(f"\nRFP Summary:\n{summary}")
-    print(f"\nTechnical Match:\n{tech_output}")
-    print(f"\nPricing Details:\n{pricing}")
+        print("\n==============================")
+        print("FINAL RFP RESPONSE (SIMULATED)")
+        print("==============================")
+        print(f"\nRFP Summary:\n{summary}")
+        print(f"\nTechnical Match:\n{tech_output}")
+        print(f"\nPricing Details:\n{pricing}")
+    except OpenAIError as exc:
+        print(f"\n[OpenAI API Error] {exc}")
+        raise SystemExit(1)
